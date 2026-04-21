@@ -1,0 +1,940 @@
+import { Server, Socket } from "socket.io";
+import {
+  ClientToServerEvents,
+  MessageRow,
+  ServerToClientEvents,
+  Question,
+} from "../types/socket";
+import { supabase } from "../services/supabase";
+import { v4 as uuidv4 } from "uuid";
+
+type TypedSocket = Socket<
+  ClientToServerEvents,
+  ServerToClientEvents,
+  Record<string, never>,
+  { userId: string }
+>;
+
+const roomOnlineUsers = new Map<string, Set<string>>();
+const activeDuels = new Map<string, any>(); // duelId => duel state
+
+export function registerSocketHandlers(
+  io: Server<ClientToServerEvents, ServerToClientEvents>,
+  socket: TypedSocket,
+) {
+  socket.on("join_room", (roomId: string) => {
+    socket.join(roomId);
+
+    const online = roomOnlineUsers.get(roomId) ?? new Set<string>();
+    online.add(socket.data.userId);
+    roomOnlineUsers.set(roomId, online);
+
+    io.to(roomId).emit("room_presence", {
+      roomId,
+      onlineUserIds: Array.from(online),
+    });
+  });
+
+  socket.on("send_message", async ({ roomId, content }) => {
+    if (!supabase) {
+      socket.emit("error", "Supabase is not configured");
+      return;
+    }
+
+    const trimmed = content.trim();
+    if (!roomId || !trimmed) {
+      socket.emit("error", "roomId and content are required");
+      return;
+    }
+
+    const { data: membership, error: membershipError } = await supabase
+      .from("room_members")
+      .select("room_id")
+      .eq("room_id", roomId)
+      .eq("user_id", socket.data.userId)
+      .maybeSingle();
+
+    if (membershipError || !membership) {
+      socket.emit("error", "You are not a member of this room");
+      return;
+    }
+
+    const { data: insertedMessage, error: insertError } = await supabase
+      .from("messages")
+      .insert({
+        room_id: roomId,
+        user_id: socket.data.userId,
+        content: trimmed,
+        type: "text",
+      })
+      .select("id, room_id, user_id, content, type, created_at")
+      .single<MessageRow>();
+
+    if (insertError || !insertedMessage) {
+      socket.emit("error", insertError?.message ?? "Message send failed");
+      return;
+    }
+
+    io.to(roomId).emit("new_message", insertedMessage);
+  });
+
+  socket.on("send_challenge", async ({ roomId, opponentId }) => {
+    if (!supabase) {
+      socket.emit("error", "Supabase is not configured");
+      return;
+    }
+
+    if (!roomId || !opponentId) {
+      socket.emit("error", "roomId and opponentId are required");
+      return;
+    }
+
+    // Verify user is a member of the room
+    const { data: membership, error: membershipError } = await supabase
+      .from("room_members")
+      .select("room_id")
+      .eq("room_id", roomId)
+      .eq("user_id", socket.data.userId)
+      .maybeSingle();
+
+    if (membershipError || !membership) {
+      socket.emit("error", "You are not a member of this room");
+      return;
+    }
+
+    // Verify opponent is a member of the room
+    const { data: opponentMembership, error: opponentMembershipError } = await supabase
+      .from("room_members")
+      .select("room_id")
+      .eq("room_id", roomId)
+      .eq("user_id", opponentId)
+      .maybeSingle();
+
+    if (opponentMembershipError || !opponentMembership) {
+      socket.emit("error", "Opponent is not a member of this room");
+      return;
+    }
+
+    // Check if user is challenging themselves
+    if (socket.data.userId === opponentId) {
+      socket.emit("error", "You cannot challenge yourself");
+      return;
+    }
+
+    // Check if there's already an active duel in this room
+    for (const [duelId, duelState] of activeDuels.entries()) {
+      if (duelState.roomId === roomId && 
+          (duelState.status === 'active' || duelState.status === 'pending')) {
+        socket.emit("error", "There is already an active duel in this room");
+        return;
+      }
+    }
+
+    // Get the most recent quiz for this room
+    const { data: quiz, error: quizError } = await supabase
+      .from("quizzes")
+      .select("id, questions")
+      .eq("room_id", roomId)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (quizError) {
+      socket.emit("error", quizError.message);
+      return;
+    }
+
+    if (!quiz) {
+      socket.emit("error", "No quiz found for this room");
+      return;
+    }
+
+    // Create duel record
+    const { data: duel, error: duelError } = await supabase
+      .from("duels")
+      .insert({
+        room_id: roomId,
+        challenger_id: socket.data.userId,
+        opponent_id: opponentId,
+        quiz_id: quiz.id,
+        status: 'pending'
+      })
+      .select("id, room_id, challenger_id, opponent_id, quiz_id, status, created_at")
+      .single();
+
+    if (duelError || !duel) {
+      socket.emit("error", duelError?.message ?? "Failed to create challenge");
+      return;
+    }
+
+    // Get challenger name
+    const { data: challengerData, error: challengerError } = await supabase
+      .from("users")
+      .select("username")
+      .eq("id", socket.data.userId)
+      .single();
+
+    if (challengerError) {
+      socket.emit("error", "Failed to get challenger info");
+      return;
+    }
+
+    if (!challengerData) {
+      socket.emit("error", "Challenger not found");
+      return;
+    }
+
+    // Emit challenge received to opponent
+    io.to(opponentId.toString()).emit("challenge_received", {
+      duelId: duel.id,
+      challengerId: socket.data.userId,
+      challengerName: challengerData.username,
+    });
+
+    // Confirm challenge sent to challenger
+    socket.emit("challenge_sent", {
+      duelId: duel.id,
+      roomId,
+      opponentId,
+    } as const);
+  });
+
+  socket.on("respond_challenge", async ({ duelId, accept }) => {
+    if (!supabase) {
+      socket.emit("error", "Supabase is not configured");
+      return;
+    }
+
+    if (!duelId || accept === undefined) {
+      socket.emit("error", "duelId and accept are required");
+      return;
+    }
+
+    // Get the duel
+    const { data: duel, error: duelError } = await supabase
+      .from("duels")
+      .select("id, room_id, challenger_id, opponent_id, quiz_id, status")
+      .eq("id", duelId)
+      .maybeSingle();
+
+    if (duelError) {
+      socket.emit("error", duelError.message);
+      return;
+    }
+
+    if (!duel) {
+      socket.emit("error", "Duel not found");
+      return;
+    }
+
+    // Verify user is the opponent
+    if (duel.opponent_id !== socket.data.userId) {
+      socket.emit("error", "You are not authorized to respond to this challenge");
+      return;
+    }
+
+    // Check if duel is still pending
+    if (duel.status !== 'pending') {
+      socket.emit("error", "Duel is no longer pending");
+      return;
+    }
+
+    // Update duel status
+    if (!supabase) {
+      socket.emit("error", "Supabase is not configured");
+      return;
+    }
+
+    const { data: updatedDuel, error: updateError } = await supabase
+      .from("duels")
+      .update({
+        status: accept ? 'active' : 'declined'
+      })
+      .eq("id", duelId)
+      .select("id, room_id, challenger_id, opponent_id, status, updated_at")
+      .single();
+
+    if (updateError) {
+      socket.emit("error", updateError.message);
+      return;
+    }
+
+    if (accept) {
+    // Get the quiz for this duel
+    const { data: quizData, error: quizError } = await supabase
+      .from("quizzes")
+      .select("questions")
+      .eq("id", (duel as any).quiz_id)
+      .single<{ questions: Question[] }>();
+
+      if (quizError) {
+        socket.emit("error", quizError.message);
+        return;
+      }
+
+      // Initialize duel state
+      const questions: Question[] = quizData.questions;
+      const duelState = {
+        duelId: duel.id,
+        roomId: duel.room_id,
+        challengerId: duel.challenger_id,
+        opponentId: duel.opponent_id,
+        questions: questions.slice(0, 5), // Take first 5 questions
+        currentIndex: 0,
+        scores: {
+          [duel.challenger_id]: 0,
+          [duel.opponent_id]: 0
+        },
+        buzzLocked: false,
+        buzzerId: null,
+        answerTimer: null,
+        status: 'active'
+      };
+
+      activeDuels.set(duel.id, duelState);
+
+      // Notify both players that duel is starting
+      const firstQuestion = duelState.questions[0];
+      io.to(duel.challenger_id.toString()).emit("duel_started", {
+        duelId: duel.id,
+        challengerId: duel.challenger_id,
+        opponentId: duel.opponent_id,
+        question: firstQuestion,
+        questionNumber: 1,
+        total: duelState.questions.length
+      });
+
+      io.to(duel.opponent_id.toString()).emit("duel_started", {
+        duelId: duel.id,
+        challengerId: duel.challenger_id,
+        opponentId: duel.opponent_id,
+        question: firstQuestion,
+        questionNumber: 1,
+        total: duelState.questions.length
+      });
+    } else {
+      // Notify both players that duel was declined
+      io.to(duel.challenger_id.toString()).emit("duel_ended", {
+        duelId: duel.id,
+        winnerId: duel.opponent_id, // Opponent wins by default when challenger declines
+        finalScores: {
+          challenger: 0,
+          opponent: 0
+        }
+      });
+
+      io.to(duel.opponent_id.toString()).emit("duel_ended", {
+        duelId: duel.id,
+        winnerId: duel.opponent_id,
+        finalScores: {
+          challenger: 0,
+          opponent: 0
+        }
+      });
+    }
+  });
+
+  socket.on("player_buzz", async ({ duelId, userId }) => {
+    if (!supabase) {
+      socket.emit("error", "Supabase is not configured");
+      return;
+    }
+
+    if (!duelId || !userId) {
+      socket.emit("error", "duelId and userId are required");
+      return;
+    }
+
+    const duelState = activeDuels.get(duelId);
+    if (!duelState) {
+      socket.emit("error", "Duel not found or already ended");
+      return;
+    }
+
+    // Verify user is part of this duel
+    if (userId !== duelState.challengerId && userId !== duelState.opponentId) {
+      socket.emit("error", "You are not part of this duel");
+      return;
+    }
+
+    // Check if buzz is already locked
+    if (duelState.buzzLocked) {
+      return; // Ignore if already buzzed
+    }
+
+    // Lock the buzz
+    duelState.buzzLocked = true;
+    duelState.buzzerId = userId;
+
+    // Get buzzer name
+    const { data: buzzerData, error: buzzerError } = await supabase
+      .from("users")
+      .select("username")
+      .eq("id", userId)
+      .single();
+
+    if (buzzerError) {
+      socket.emit("error", "Failed to get buzzer info");
+      return;
+    }
+
+    // Emit buzz locked to both players
+    io.to(duelState.challengerId.toString()).emit("buzz_locked", {
+      duelId,
+      buzzerId: userId,
+      buzzerName: buzzerData.username,
+    });
+
+    io.to(duelState.opponentId.toString()).emit("buzz_locked", {
+      duelId,
+      buzzerId: userId,
+      buzzerName: buzzerData.username,
+    });
+
+    // Start answer timer (4 seconds)
+    duelState.answerTimer = setTimeout(() => {
+      // Timer expired without answer
+      handleAnswerTimeout(io, duelState);
+    }, 4000);
+  });
+
+  socket.on("submit_answer", async ({ duelId, userId, answerIndex }) => {
+    if (!supabase) {
+      socket.emit("error", "Supabase is not configured");
+      return;
+    }
+
+    if (!duelId || !userId || answerIndex === undefined) {
+      socket.emit("error", "duelId, userId, and answerIndex are required");
+      return;
+    }
+
+    const duelState = activeDuels.get(duelId);
+    if (!duelState) {
+      socket.emit("error", "Duel not found or already ended");
+      return;
+    }
+
+    // Verify user is part of this duel
+    if (userId !== duelState.challengerId && userId !== duelState.opponentId) {
+      socket.emit("error", "You are not part of this duel");
+      return;
+    }
+
+    // Verify user is the buzzer
+    if (userId !== duelState.buzzerId) {
+      socket.emit("error", "Only the buzzer can submit an answer");
+      return;
+    }
+
+    // Clear the timer
+    if (duelState.answerTimer) {
+      clearTimeout(duelState.answerTimer);
+      duelState.answerTimer = null;
+    }
+
+    // Check answer correctness
+    const currentQuestion = duelState.questions[duelState.currentIndex];
+    const isCorrect = answerIndex === currentQuestion.correct;
+
+    // Update scores
+    if (isCorrect) {
+      duelState.scores[userId] += 1;
+    }
+
+    // Get correct answer info for feedback
+    const correctIndex = currentQuestion.correct;
+    const explanation = currentQuestion.explanation;
+
+    // Emit answer result to both players
+    io.to(duelState.challengerId.toString()).emit("answer_result", {
+      duelId,
+      correct: isCorrect,
+      correctIndex,
+      explanation,
+      scores: {
+        challenger: duelState.scores[duelState.challengerId],
+        opponent: duelState.scores[duelState.opponentId]
+      }
+    });
+
+    io.to(duelState.opponentId.toString()).emit("answer_result", {
+      duelId,
+      correct: isCorrect,
+      correctIndex,
+      explanation,
+      scores: {
+        challenger: duelState.scores[duelState.challengerId],
+        opponent: duelState.scores[duelState.opponentId]
+      }
+    });
+
+    // Move to next question or end duel
+    duelState.currentIndex++;
+    duelState.buzzLocked = false;
+    duelState.buzzerId = null;
+
+    if (duelState.currentIndex >= duelState.questions.length) {
+      // Duel ended
+      endDuel(io, duelState);
+    } else {
+      // Next question
+      const nextQuestion = duelState.questions[duelState.currentIndex];
+      io.to(duelState.challengerId.toString()).emit("duel_started", {
+        duelId,
+        question: nextQuestion,
+        questionNumber: duelState.currentIndex + 1,
+        total: duelState.questions.length
+      });
+
+      io.to(duelState.opponentId.toString()).emit("duel_started", {
+        duelId,
+        question: nextQuestion,
+        questionNumber: duelState.currentIndex + 1,
+        total: duelState.questions.length
+      });
+    }
+  });
+
+  socket.on("leave_room", (roomId: string) => {
+    socket.leave(roomId);
+
+    const online = roomOnlineUsers.get(roomId);
+    if (!online) {
+      return;
+    }
+
+    online.delete(socket.data.userId);
+    if (online.size === 0) {
+      roomOnlineUsers.delete(roomId);
+    }
+
+    io.to(roomId).emit("room_presence", {
+      roomId,
+      onlineUserIds: Array.from(online),
+    });
+  });
+
+    socket.on("disconnect", () => {
+      for (const [roomId, online] of roomOnlineUsers.entries()) {
+        if (!online.has(socket.data.userId)) {
+          continue;
+        }
+
+        online.delete(socket.data.userId);
+        if (online.size === 0) {
+          roomOnlineUsers.delete(roomId);
+        }
+
+        io.to(roomId).emit("room_presence", {
+          roomId,
+          onlineUserIds: Array.from(online),
+        });
+      }
+
+      // Handle any active duels for this user
+      for (const [duelId, duelState] of activeDuels.entries()) {
+        if (duelState.challengerId === socket.data.userId || 
+            duelState.opponentId === socket.data.userId) {
+          // User left during duel, declare opponent as winner
+          const winnerId = duelState.challengerId === socket.data.userId ? 
+            duelState.opponentId : duelState.challengerId;
+          
+          // Update duel in DB
+          if (supabase) {
+            supabase
+              .from("duels")
+              .update({
+                status: 'completed',
+                winner_id: winnerId,
+                score_challenger: duelState.scores[duelState.challengerId],
+                score_opponent: duelState.scores[duelState.opponentId]
+              })
+              .eq("id", duelId)
+              .then(() => {
+                // Update winner's score and streak in users table
+                if (supabase) {
+                  // Fetch current user data, then update
+                  supabase
+                    .from("users")
+                    .select("score, streak")
+                    .eq("id", winnerId)
+                    .single()
+                    .then(({ data: userData, error: userError }) => {
+                      if (!userError && userData) {
+                        supabase
+                          .from("users")
+                          .update({
+                            score: (userData.score || 0) + 1,
+                            streak: (userData.streak || 0) + 1
+                          })
+                          .eq("id", winnerId);
+                      }
+                    });
+                }
+              })
+              .catch((error) => {
+                console.error("Error updating duel in database:", error);
+              });
+          }
+
+          // Notify winner
+          io.to(winnerId.toString()).emit("duel_ended", {
+            duelId,
+            winnerId,
+            finalScores: {
+              challenger: duelState.scores[duelState.challengerId],
+              opponent: duelState.scores[duelState.opponentId]
+            }
+          });
+
+          // Notify loser (if still connected)
+          const loserId = duelState.challengerId === socket.data.userId ? 
+            duelState.challengerId : duelState.opponentId;
+          io.to(loserId.toString()).emit("duel_ended", {
+            duelId,
+            winnerId,
+            finalScores: {
+              challenger: duelState.scores[duelState.challengerId],
+              opponent: duelState.scores[duelState.opponentId]
+            }
+          });
+
+          // Remove from active duels
+          activeDuels.delete(duelId);
+        }
+      }
+    });
+}
+
+// Helper function to handle answer timeout
+function handleAnswerTimeout(io: Server<ClientToServerEvents, ServerToClientEvents>, duelState: any) {
+      // Clear timer reference
+      duelState.answerTimer = null;
+
+      // Emit answer result (incorrect due to timeout)
+      io.to(duelState.challengerId.toString()).emit("answer_result", {
+        duelId: duelState.duelId,
+        correct: false,
+        correctIndex: duelState.questions[duelState.currentIndex].correct,
+        explanation: duelState.questions[duelState.currentIndex].explanation,
+        scores: {
+          challenger: duelState.scores[duelState.challengerId],
+          opponent: duelState.scores[duelState.opponentId]
+        }
+      });
+
+      io.to(duelState.opponentId.toString()).emit("answer_result", {
+        duelId: duelState.duelId,
+        correct: false,
+        correctIndex: duelState.questions[duelState.currentIndex].correct,
+        explanation: duelState.questions[duelState.currentIndex].explanation,
+        scores: {
+          challenger: duelState.scores[duelState.challengerId],
+          opponent: duelState.scores[duelState.opponentId]
+        }
+      });
+
+      // Move to next question or end duel
+      duelState.currentIndex++;
+      duelState.buzzLocked = false;
+      duelState.buzzerId = null;
+
+      if (duelState.currentIndex >= duelState.questions.length) {
+        // Duel ended
+        endDuel(io, duelState);
+      } else {
+        // Next question
+        const nextQuestion = duelState.questions[duelState.currentIndex];
+        io.to(duelState.challengerId.toString()).emit("duel_started", {
+          duelId: duelState.duelId,
+          question: nextQuestion,
+          questionNumber: duelState.currentIndex + 1,
+          total: duelState.questions.length
+        });
+
+        io.to(duelState.opponentId.toString()).emit("duel_started", {
+          duelId: duelState.duelId,
+          question: nextQuestion,
+          questionNumber: duelState.currentIndex + 1,
+          total: duelState.questions.length
+        });
+      }
+    }
+
+    // Helper function to end a duel
+    function endDuel(io: Server<ClientToServerEvents, ServerToClientEvents>, duelState: any) {
+      // Determine winner
+      let winnerId: string | null = null;
+      if (duelState.scores[duelState.challengerId] > duelState.scores[duelState.opponentId]) {
+        winnerId = duelState.challengerId;
+      } else if (duelState.scores[duelState.opponentId] > duelState.scores[duelState.challengerId]) {
+        winnerId = duelState.opponentId;
+      } else {
+        // Tie - randomly choose winner
+        winnerId = Math.random() > 0.5 ? duelState.challengerId : duelState.opponentId;
+      }
+
+      // Update duel in database
+      if (supabase) {
+        supabase
+          .from("duels")
+          .update({
+            status: 'completed',
+            winner_id: winnerId,
+            score_challenger: duelState.scores[duelState.challengerId],
+            score_opponent: duelState.scores[duelState.opponentId]
+          })
+          .eq("id", duelState.duelId)
+          .then(() => {
+            // Update winner's score and streak in users table
+            if (supabase) {
+              // Fetch current user data, then update
+              supabase
+                .from("users")
+                .select("score, streak")
+                .eq("id", winnerId)
+                .single()
+                .then(({ data: userData, error: userError }) => {
+                  if (!userError && userData) {
+                    supabase
+                      .from("users")
+                      .update({
+                        score: (userData.score || 0) + 1,
+                        streak: (userData.streak || 0) + 1
+                      })
+                      .eq("id", winnerId);
+                  }
+                });
+            }
+          })
+          .catch((error) => {
+            console.error("Error updating duel in database:", error);
+          });
+      }
+
+      // Emit duel ended to both players
+      io.to(duelState.challengerId.toString()).emit("duel_ended", {
+        duelId: duelState.duelId,
+        winnerId,
+        finalScores: {
+          challenger: duelState.scores[duelState.challengerId],
+          opponent: duelState.scores[duelState.opponentId]
+        }
+      });
+
+      io.to(duelState.opponentId.toString()).emit("duel_ended", {
+        duelId: duelState.duelId,
+        winnerId,
+        finalScores: {
+          challenger: duelState.scores[duelState.challengerId],
+          opponent: duelState.scores[duelState.opponentId]
+        }
+      });
+
+      // Remove from active duels
+      activeDuels.delete(duelState.duelId);
+    }
+
+    // Handle any active duels for this user
+    for (const [duelId, duelState] of activeDuels.entries()) {
+      if (duelState.challengerId === socket.data.userId || 
+          duelState.opponentId === socket.data.userId) {
+        // User left during duel, declare opponent as winner
+        const winnerId = duelState.challengerId === socket.data.userId ? 
+          duelState.opponentId : duelState.challengerId;
+        
+            // Update duel in DB
+            if (supabase) {
+              supabase
+                .from("duels")
+                .update({
+                  status: 'completed',
+                  winner_id: winnerId,
+                  score_challenger: duelState.scores[duelState.challengerId],
+                  score_opponent: duelState.scores[duelState.opponentId]
+                })
+                .eq("id", duelId)
+                .then(() => {
+                  // Update winner's score and streak in users table
+                  if (supabase) {
+                    // Fetch current user data, then update
+                    supabase
+                      .from("users")
+                      .select("score, streak")
+                      .eq("id", winnerId)
+                      .single()
+                      .then(({ data: userData, error: userError }) => {
+                        if (!userError && userData) {
+                          supabase
+                            .from("users")
+                            .update({
+                              score: (userData.score || 0) + 1,
+                              streak: (userData.streak || 0) + 1
+                            })
+                            .eq("id", winnerId);
+                        }
+                      });
+                  }
+                })
+                .catch((error) => {
+                  console.error("Error updating duel in database:", error);
+                });
+
+        // Notify winner
+        io.to(winnerId.toString()).emit("duel_ended", {
+          duelId,
+          winnerId,
+          finalScores: {
+            challenger: duelState.scores[duelState.challengerId],
+            opponent: duelState.scores[duelState.opponentId]
+          }
+        });
+
+          // Notify loser (if still connected)
+          const loserId = duelState.challengerId === socket.data.userId ? 
+            duelState.challengerId : duelState.opponentId;
+          io.to(loserId.toString()).emit("duel_ended", {
+            duelId,
+            winnerId,
+            finalScores: {
+              challenger: duelState.scores[duelState.challengerId],
+              opponent: duelState.scores[duelState.opponentId]
+            }
+          });
+
+          // Remove from active duels
+          activeDuels.delete(duelId);
+        }
+      }
+    });
+}
+
+// Helper function to handle answer timeout
+function handleAnswerTimeout(io: Server<ClientToServerEvents, ServerToClientEvents>, duelState: any) {
+  // Clear timer reference
+  duelState.answerTimer = null;
+
+  // Emit answer result (incorrect due to timeout)
+  io.to(duelState.challengerId.toString()).emit("answer_result", {
+    duelId: duelState.duelId,
+    correct: false,
+    correctIndex: duelState.questions[duelState.currentIndex].correct,
+    explanation: duelState.questions[duelState.currentIndex].explanation,
+    scores: {
+      challenger: duelState.scores[duelState.challengerId],
+      opponent: duelState.scores[duelState.opponentId]
+    }
+  });
+
+  io.to(duelState.opponentId.toString()).emit("answer_result", {
+    duelId: duelState.duelId,
+    correct: false,
+    correctIndex: duelState.questions[duelState.currentIndex].correct,
+    explanation: duelState.questions[duelState.currentIndex].explanation,
+    scores: {
+      challenger: duelState.scores[duelState.challengerId],
+      opponent: duelState.scores[duelState.opponentId]
+    }
+  });
+
+  // Move to next question or end duel
+  duelState.currentIndex++;
+  duelState.buzzLocked = false;
+  duelState.buzzerId = null;
+
+  if (duelState.currentIndex >= duelState.questions.length) {
+    // Duel ended
+    endDuel(io, duelState);
+  } else {
+    // Next question
+    const nextQuestion = duelState.questions[duelState.currentIndex];
+    io.to(duelState.challengerId.toString()).emit("duel_started", {
+      duelId: duelState.duelId,
+      question: nextQuestion,
+      questionNumber: duelState.currentIndex + 1,
+      total: duelState.questions.length
+    });
+
+    io.to(duelState.opponentId.toString()).emit("duel_started", {
+      duelId: duelState.duelId,
+      question: nextQuestion,
+      questionNumber: duelState.currentIndex + 1,
+      total: duelState.questions.length
+    });
+  }
+}
+
+// Helper function to end a duel
+function endDuel(io: Server<ClientToServerEvents, ServerToClientEvents>, duelState: any) {
+  // Determine winner
+  let winnerId: string | null = null;
+  if (duelState.scores[duelState.challengerId] > duelState.scores[duelState.opponentId]) {
+    winnerId = duelState.challengerId;
+  } else if (duelState.scores[duelState.opponentId] > duelState.scores[duelState.challengerId]) {
+    winnerId = duelState.opponentId;
+  } else {
+    // Tie - randomly choose winner
+    winnerId = Math.random() > 0.5 ? duelState.challengerId : duelState.opponentId;
+  }
+
+    // Update duel in database
+  if (supabase) {
+    supabase
+      .from("duels")
+      .update({
+        status: 'completed',
+        winner_id: winnerId,
+        score_challenger: duelState.scores[duelState.challengerId],
+        score_opponent: duelState.scores[duelState.opponentId]
+      })
+      .eq("id", duelState.duelId)
+      .then(() => {
+        // Update winner's score and streak in users table
+        if (supabase) {
+          // Fetch current user data, then update
+          supabase
+            .from("users")
+            .select("score, streak")
+            .eq("id", winnerId)
+            .single()
+            .then(({ data: userData, error: userError }) => {
+              if (!userError && userData) {
+                supabase
+                  .from("users")
+                  .update({
+                    score: (userData.score || 0) + 1,
+                    streak: (userData.streak || 0) + 1
+                  })
+                  .eq("id", winnerId);
+              }
+            });
+        }
+      })
+      .catch((error) => {
+        console.error("Error updating duel in database:", error);
+      });
+  }
+
+  // Emit duel ended to both players
+  io.to(duelState.challengerId.toString()).emit("duel_ended", {
+    duelId: duelState.duelId,
+    winnerId,
+    finalScores: {
+      challenger: duelState.scores[duelState.challengerId],
+      opponent: duelState.scores[duelState.opponentId]
+    }
+  });
+
+  io.to(duelState.opponentId.toString()).emit("duel_ended", {
+    duelId: duelState.duelId,
+    winnerId,
+    finalScores: {
+      challenger: duelState.scores[duelState.challengerId],
+      opponent: duelState.scores[duelState.opponentId]
+    }
+  });
+
+  // Remove from active duels
+  activeDuels.delete(duelState.duelId);
+}
